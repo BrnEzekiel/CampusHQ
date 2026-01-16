@@ -1,0 +1,11 @@
+aiohttp
+python-dotenv
+pdf2image # Requires poppler-utils to be installed on the system (e.g., `sudo apt-get install poppler-utils` on Debian/Ubuntu)
+PyPDF2
+google-api-python-client
+google-auth-oauthlib
+python-telegram-bot
+Pillow
+pytesseract # Requires Tesseract-OCR to be installed on the system (e.g., `sudo apt-get install tesseract-ocr` on Debian/Ubuntu)
+apscheduler
+tzdata
