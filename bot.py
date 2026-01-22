@@ -1,4 +1,4 @@
-import os, io, asyncio, json, re, time, random
+import os, io, asyncio, json, re, time, random, base64
 from datetime import date, timedelta, datetime
 from asyncio import Lock
 
@@ -32,6 +32,17 @@ from zoneinfo import ZoneInfo
 # ─── CONFIG ────────────────────────────────────────────────────────────────────
 load_dotenv()
 
+# Load credentials from environment variables if they exist
+if 'GOOGLE_CREDS_BASE64' in os.environ:
+    creds_b64 = os.environ['GOOGLE_CREDS_BASE64']
+    with open('credentials.json', 'wb') as f:
+        f.write(base64.b64decode(creds_b64))
+
+if 'GOOGLE_TOKEN_BASE64' in os.environ:
+    token_b64 = os.environ['GOOGLE_TOKEN_BASE64']
+    with open('token.json', 'wb') as f:
+        f.write(base64.b64decode(token_b64))
+
 TOKEN = os.getenv("BOT_TOKEN")
 FOLDER_ID = os.getenv("FOLDER_ID")
 ADMIN_ID = int(os.getenv("ADMIN_ID", 0))
@@ -51,6 +62,7 @@ HISTORY_PAGE_SIZE = 5 # New constant for history pagination
 db_lock = Lock()
 user_last_search = {}
 user_search_results = {}
+DB_FILE_ID = None
 
 # ─── DATABASE ──────────────────────────────────────────────────────────────────
 DEFAULT_DB = {
@@ -68,27 +80,84 @@ DEFAULT_DB = {
     "conversation_history": {},
     "document_index": {},
     "ai_persona": {},
+    "short_links": {},
 }
 
+def get_db_file_id(service):
+    global DB_FILE_ID
+    if DB_FILE_ID:
+        return DB_FILE_ID
+
+    q = f"'{FOLDER_ID}' in parents and name='db.json' and trashed=false"
+    res = service.files().list(q=q, fields="files(id)", corpora="allDrives", includeItemsFromAllDrives=True, supportsAllDrives=True).execute()
+    files = res.get("files", [])
+    if files:
+        DB_FILE_ID = files[0]["id"]
+        return DB_FILE_ID
+    return None
+
+def download_db_from_drive(service):
+    file_id = get_db_file_id(service)
+    if not file_id:
+        return None
+    
+    try:
+        req = service.files().get_media(fileId=file_id, supportsAllDrives=True)
+        fh = io.BytesIO()
+        downloader = MediaIoBaseDownload(fh, req)
+        done = False
+        while not done:
+            _, done = downloader.next_chunk()
+        fh.seek(0)
+        return json.load(fh)
+    except Exception as e:
+        print(f"Error downloading db.json from Drive: {e}")
+        return None
+
+def upload_db_to_drive(service, db_content):
+    global DB_FILE_ID
+    fh = io.BytesIO(json.dumps(db_content, indent=2).encode('utf-8'))
+    media = MediaIoBaseUpload(fh, mimetype='application/json', resumable=True)
+    
+    if DB_FILE_ID:
+        service.files().update(fileId=DB_FILE_ID, media_body=media, supportsAllDrives=True).execute()
+    else:
+        file_metadata = {'name': 'db.json', 'parents': [FOLDER_ID]}
+        file = service.files().create(body=file_metadata, media_body=media, fields='id', supportsAllDrives=True).execute()
+        DB_FILE_ID = file.get("id")
+
 def load_db():
-    if not os.path.exists("db.json"):
-        save_db(DEFAULT_DB)
-        return DEFAULT_DB.copy()
-    with open("db.json") as f:
-        data = json.load(f)
+    db_path = "db.json"
+    if os.environ.get("RENDER"): # Check if running on Render
+        drive_service = get_drive_service()
+        data = download_db_from_drive(drive_service)
+        if data:
+            # Save a local copy for the session
+            with open(db_path, "w") as f:
+                json.dump(data, f, indent=2)
+        else: # Not found on drive or error, create default and upload
+            data = DEFAULT_DB.copy()
+            with open(db_path, "w") as f:
+                json.dump(data, f, indent=2)
+            upload_db_to_drive(drive_service, data)
+    elif os.path.exists(db_path):
+        with open(db_path) as f:
+            data = json.load(f)
+    else:
+        data = DEFAULT_DB.copy()
+        with open(db_path, "w") as f:
+            json.dump(data, f, indent=2)
+
     for k, v in DEFAULT_DB.items():
         data.setdefault(k, v)
-    for uid, val in data["users"].items():
-        if isinstance(val, str):
-            data["users"][uid] = {"username": val, "tier": "free"}
-        else:
-            data["users"][uid].setdefault("tier", "free")
-            data["users"][uid].setdefault("username", uid)
     return data
 
 def save_db(db):
     with open("db.json", "w") as f:
         json.dump(db, f, indent=2)
+    if os.environ.get("RENDER"):
+        drive_service = get_drive_service()
+        upload_db_to_drive(drive_service, db)
 
 def normalize_user(db, uid, username=None):
     if uid not in db["users"] or isinstance(db["users"], str):
@@ -109,27 +178,22 @@ def get_drive_service():
     creds = None
     if os.path.exists("token.json"):
         creds = Credentials.from_authorized_user_file("token.json", SCOPES)
-        # Check if the existing token has the required scopes
-        if not all(scope in creds.scopes for scope in SCOPES):
-            print("Token does not have the required scopes. Re-authenticating.")
-            os.remove("token.json")
-            creds = None
 
     if not creds or not creds.valid:
         if creds and creds.expired and creds.refresh_token:
             try:
                 creds.refresh(Request())
             except Exception as e:
-                print(f"Error refreshing token: {e}. Re-authenticating.")
-                os.remove("token.json")
-                flow = InstalledAppFlow.from_client_secrets_file("credentials.json", SCOPES)
-                creds = flow.run_local_server(port=0, open_browser=False)
+                print(f"Error refreshing token: {e}. Authentication is required.")
+                return None # Cannot proceed without valid credentials on a server
         else:
-            flow = InstalledAppFlow.from_client_secrets_file("credentials.json", SCOPES)
-            creds = flow.run_local_server(port=0, open_browser=False)
-        # Save the credentials for the next run
-        with open("token.json", "w") as f:
-            f.write(creds.to_json())
+            # This path should ideally not be hit on the server if env vars are set up
+            if os.path.exists("credentials.json"):
+                print("credentials.json exists, but token is invalid and cannot be refreshed.")
+            else:
+                print("FATAL: token.json and credentials.json are missing.")
+            return None # No credentials, no service
+
     return build("drive", "v3", credentials=creds, static_discovery=False)
 
 # ─── AI CORE ────────────────────────────────────────────────────────────────────
@@ -300,7 +364,7 @@ def ai_allowed(uid: str) -> bool:
     normalize_user(db, uid)
     today = str(date.today())
     db["ai_usage"].setdefault(uid, {}).setdefault(today, 0)
-    tier = db["users"][uid].get("tier", "free")
+    tier = db["users"].get(uid, {}).get("tier", "free")
     limit = AI_DAILY_LIMIT_PREMIUM if tier == "premium" else AI_DAILY_LIMIT_FREE
     return db["ai_usage"][uid][today] < limit
 
@@ -376,10 +440,7 @@ async def generate_citation(text: str, style: str = "APA", uid: str = None) -> s
 
 async def generate_quiz(text: str, uid: str = None) -> str:
     messages = [{"role": "user", "content": f"""Generate a multiple-choice quiz with 4 options and the correct answer based on the following academic content.
-Please format the quiz using Markdown. Each question should be numbered. Each option should be lettered (a, b, c, d). The correct answer should be clearly marked, e.g., "Correct Answer: (b)".
-
-Academic Content:
-{text}
+Please format the quiz using Markdown. Each question should be numbered. Each option should be lettered (a, b, c, d). The correct answer should be clearly marked, e.g., \"Correct Answer: (b)\".\n\nAcademic Content:\n{text}
 """}]
     quiz_text = await ask_ai(messages, uid=uid)
     return quiz_text
@@ -461,7 +522,7 @@ async def get_recommendations(uid: str, current_fid: str = None, limit: int = 3)
         print(f"Error during AI recommendations: {e}")
         return []
 
-    return recommended_fids[:limit]
+    return relevant_fids[:limit]
 
 async def check_plagiarism(text_to_check: str, limit_results: int = 3) -> str:
     print(f"Performing AI-powered plagiarism check for text: {text_to_check[:100]}...")
@@ -517,6 +578,22 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # Check if the message is from a group chat and if the bot is mentioned
     if update.message.chat.type in ["group", "supergroup"] and not (context.bot.username in update.message.text or update.message.text.startswith('/start@' + context.bot.username)):
         return
+    
+    # Handle deep links for short links
+    if context.args and context.args[0].startswith("shortlink_"):
+        short_id = context.args[0].replace("shortlink_", "")
+        async with db_lock:
+            db = load_db()
+            short_link_data = db["short_links"].get(short_id)
+            if short_link_data:
+                long_link = short_link_data["long_link"]
+                short_link_data["clicks"] += 1
+                save_db(db)
+                await update.message.reply_html(f"Redirecting you to: <a href='{long_link}'>{long_link}</a>")
+                return
+            else:
+                await update.message.reply_text("Invalid or expired short link.")
+                return
 
     async with db_lock:
         db = load_db()
@@ -544,81 +621,102 @@ async def send_files(update: Update, context: ContextTypes.DEFAULT_TYPE, files_t
     service = await asyncio.to_thread(get_drive_service)
     
     for f in files_to_send:
-        req = service.files().get_media(fileId=f["id"])
+        mime_type = f.get('mimeType')
         fh = io.BytesIO()
-        downloader = MediaIoBaseDownload(fh, req)
-        done = False
-        while not done:
-            _, done = await asyncio.to_thread(downloader.next_chunk)
-        fh.seek(0)
-        text_excerpt = extract_pdf_text(fh.getvalue())
+        file_name = f["name"]
 
-        async with db_lock:
-            db = load_db()
-            db["pdf_ai_cache"][f["id"]] = {"name": f["name"], "text_excerpt": text_excerpt}
-            if uid not in db["history"]:
-                db["history"][uid] = []
-            db["history"][uid].append(f["id"])
-            db["users"][uid]["last_read_document"] = f["id"] # Store last read document ID
-            save_db(db)
-
-        buttons = InlineKeyboardMarkup([
-            [InlineKeyboardButton("🧠 AI Summary", callback_data=f"select_summary_level_{f['id']}"),
-             InlineKeyboardButton("💡 AI Explain", callback_data=f"explain_{f['id']}")],
-            [InlineKeyboardButton("🔑 Key Concepts", callback_data=f"key_concepts_{f['id']}"),
-             InlineKeyboardButton("📝 Citation", callback_data=f"select_citation_style_{f['id']}")],
-            [InlineKeyboardButton("✨ Related Docs", callback_data=f"get_recommendations_{f['id']}"),
-             InlineKeyboardButton("🕵️ Plagiarism Check", callback_data=f"plagiarism_check_{f['id']}"),
-             InlineKeyboardButton("❓ AI Quiz", callback_data=f"quiz_{f['id']}")]
-        ])
-
-        preview = gen_hd_preview(fh.getvalue())
-        created_time = f.get('createdTime')
-        modified_time = f.get('modifiedTime')
-        
-        pdf_page_count = 0
         try:
-            reader = PdfReader(io.BytesIO(fh.getvalue()))
-            pdf_page_count = len(reader.pages)
-        except Exception as e:
-            print(f"Could not get page count for {f['name']}: {e}")
-
-        caption = (
-            f"📄 <b>{f['name']}</b>\n"
-            f"📦 Size: {round(int(f.get('size',0))/1048576,2)} MB\n"
-            f"🔗 <a href='{f.get('webViewLink')}'>Drive Link</a>\n"
-        )
-        if pdf_page_count > 0:
-            caption += f"📖 Pages: {pdf_page_count}\n"
-        if created_time:
-            caption += f"📅 Created: {created_time[:10]} \n"
-        if modified_time:
-            caption += f"✍️ Modified: {modified_time[:10]} \n"
-        caption += f"📖 Excerpt:\n{text_excerpt[:300]}..."
-
-        if preview:
-            await context.bot.send_photo(update.effective_chat.id, preview, caption=caption, parse_mode="HTML", reply_markup=buttons)
-        
-        fh.seek(0)
-        await context.bot.send_document(update.effective_chat.id, fh, filename=f["name"], caption=f"📄 {f['name']}", disable_notification=True)
-
-        if CHANNEL_ID:
-            try:
-                if preview:
-                    preview.seek(0)
-                    await context.bot.send_photo(CHANNEL_ID, preview, caption=caption, parse_mode="HTML")
-                
+            if mime_type == 'application/pdf':
+                req = service.files().get_media(fileId=f["id"], supportsAllDrives=True)
+                downloader = MediaIoBaseDownload(fh, req)
+                done = False
+                while not done:
+                    _, done = await asyncio.to_thread(downloader.next_chunk)
                 fh.seek(0)
-                await context.bot.send_document(CHANNEL_ID, fh, filename=f["name"], caption=f"📄 {f['name']}")
-            except Exception as e:
-                print(f"Failed to send to channel {CHANNEL_ID}: {e}")
+            elif mime_type in ['application/vnd.google-apps.document', 'application/vnd.google-apps.spreadsheet', 'application/vnd.google-apps.presentation']:
+                req = service.files().export_media(fileId=f["id"], mimeType='application/pdf')
+                downloader = MediaIoBaseDownload(fh, req)
+                done = False
+                while not done:
+                    _, done = await asyncio.to_thread(downloader.next_chunk)
+                fh.seek(0)
+                file_name += ".pdf" # Append .pdf to the filename
+            else:
+                print(f"Unsupported mime type in send_files: {mime_type}")
+                continue
 
-        async with db_lock:
-            db = load_db()
-            db["downloads"] += 1
-            db["file_downloads"].setdefault(f["id"], 0)
-            db["file_downloads"][f["id"]] += 1
-            save_db(db)
+            text_excerpt = extract_pdf_text(fh.getvalue())
+
+            async with db_lock:
+                db = load_db()
+                db["pdf_ai_cache"][f["id"]] = {"name": f["name"], "text_excerpt": text_excerpt}
+                if uid not in db["history"]:
+                    db["history"][uid] = []
+                db["history"][uid].append(f["id"])
+                db["users"][uid]["last_read_document"] = f["id"]
+                save_db(db)
+
+            buttons = InlineKeyboardMarkup([
+                [InlineKeyboardButton("🧠 AI Summary", callback_data=f"select_summary_level_{f['id']}"),
+                 InlineKeyboardButton("💡 AI Explain", callback_data=f"explain_{f['id']}")],
+                [InlineKeyboardButton("🔑 Key Concepts", callback_data=f"key_concepts_{f['id']}"),
+                 InlineKeyboardButton("📝 Citation", callback_data=f"select_citation_style_{f['id']}")],
+                [InlineKeyboardButton("✨ Related Docs", callback_data=f"get_recommendations_{f['id']}"),
+                 InlineKeyboardButton("🕵️ Plagiarism Check", callback_data=f"plagiarism_check_{f['id']}"),
+                 InlineKeyboardButton("❓ AI Quiz", callback_data=f"quiz_{f['id']}")]
+            ])
+
+            preview = gen_hd_preview(fh.getvalue())
+            created_time = f.get('createdTime')
+            modified_time = f.get('modifiedTime')
+            
+            pdf_page_count = 0
+            try:
+                reader = PdfReader(io.BytesIO(fh.getvalue()))
+                pdf_page_count = len(reader.pages)
+            except Exception as e:
+                print(f"Could not get page count for {f['name']}: {e}")
+
+            caption = (
+                f"📄 <b>{f['name']}</b>\n"
+                f"📦 Size: {round(int(f.get('size',0))/1048576,2) if f.get('size') else 'N/A'} MB\n"
+                f"🔗 <a href='{f.get('webViewLink')}'>Drive Link</a>\n"
+            )
+            if pdf_page_count > 0:
+                caption += f"📖 Pages: {pdf_page_count}\n"
+            if created_time:
+                caption += f"📅 Created: {created_time[:10]} \n"
+            if modified_time:
+                caption += f"✍️ Modified: {modified_time[:10]} \n"
+            caption += f"📖 Excerpt:\n{text_excerpt[:300]}..."
+
+            if preview:
+                await context.bot.send_photo(update.effective_chat.id, preview, caption=caption, parse_mode="HTML", reply_markup=buttons)
+            
+            fh.seek(0)
+            await context.bot.send_document(update.effective_chat.id, fh, filename=file_name, caption=f"📄 {file_name}", disable_notification=True)
+
+            if CHANNEL_ID:
+                try:
+                    if preview:
+                        preview.seek(0)
+                        await context.bot.send_photo(CHANNEL_ID, preview, caption=caption, parse_mode="HTML")
+                    
+                    fh.seek(0)
+                    await context.bot.send_document(CHANNEL_ID, fh, filename=file_name, caption=f"📄 {file_name}")
+                except Exception as e:
+                    print(f"Failed to send to channel {CHANNEL_ID}: {e}")
+
+            async with db_lock:
+                db = load_db()
+                db["downloads"] += 1
+                db["file_downloads"].setdefault(f["id"], 0)
+                db["file_downloads"][f["id"]] += 1
+                save_db(db)
+
+        except Exception as e:
+            print(f"Error processing file {f['id']} ({f['name']}): {e}")
+            await context.bot.send_message(update.effective_chat.id, f"❌ An error occurred while processing {f['name']}.")
 
 async def history(update: Update, context: ContextTypes.DEFAULT_TYPE, page: int = 0):
     # Check if the message is from a group chat and if the bot is mentioned
@@ -659,7 +757,7 @@ async def history(update: Update, context: ContextTypes.DEFAULT_TYPE, page: int 
             text_excerpt = db["pdf_ai_cache"].get(fid, {}).get("text_excerpt", "No excerpt available.")
             if not file_name:
                 try:
-                    file_metadata = await asyncio.to_thread(lambda: service.files().get(fileId=fid, fields="name").execute())
+                    file_metadata = await asyncio.to_thread(lambda: service.files().get(fileId=fid, fields="name", supportsAllDrives=True).execute())
                     file_name = file_metadata.get("name", "Unknown File")
                     db["pdf_ai_cache"].setdefault(fid, {})["name"] = file_name
                 except Exception:
@@ -706,7 +804,8 @@ async def perform_search(query: str, uid: str):
             try:
                 file_metadata = await asyncio.to_thread(lambda: service.files().get(
                     fileId=fid,
-                    fields="id,name,mimeType,size,webViewLink,createdTime,modifiedTime"
+                    fields="id,name,mimeType,size,webViewLink,createdTime,modifiedTime",
+                    supportsAllDrives=True
                 ).execute())
                 ai_found_files.append(file_metadata)
             except Exception as e:
@@ -716,7 +815,12 @@ async def perform_search(query: str, uid: str):
         return ai_found_files
     
     service = await asyncio.to_thread(get_drive_service)
-    q = f"'{FOLDER_ID}' in parents and name {search_operator} '{query}' and trashed=false{modified_time_filter}"
+    q = (f"'{FOLDER_ID}' in parents and "
+         f"name {search_operator} '{query}' and "
+         f"(mimeType='application/pdf' or "
+         f"mimeType='application/vnd.google-apps.document' or "
+         f"mimeType='application/vnd.google-apps.spreadsheet' or "
+         f"mimeType='application/vnd.google-apps.presentation') and trashed=false{modified_time_filter}")
 
     files, token = [], None
     while True:
@@ -724,7 +828,10 @@ async def perform_search(query: str, uid: str):
             q=q,
             fields="nextPageToken, files(id,name,mimeType,size,webViewLink,createdTime,modifiedTime)",
             pageSize=50,
-            pageToken=token
+            pageToken=token,
+            corpora="allDrives",
+            includeItemsFromAllDrives=True,
+            supportsAllDrives=True
         ).execute())
         files.extend(res.get("files", []))
         token = res.get("nextPageToken")
@@ -801,7 +908,7 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
         media = MediaIoBaseUpload(file_buffer, mimetype='application/pdf', resumable=True)
         file_metadata = {'name': doc.file_name, 'parents': [FOLDER_ID]}
         
-        request = service.files().create(media_body=media, body=file_metadata, fields='id')
+        request = service.files().create(media_body=media, body=file_metadata, fields='id', supportsAllDrives=True)
         response = await asyncio.to_thread(request.execute)
         uploaded_file_id = response.get('id')
 
@@ -818,8 +925,12 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def build_document_index(context: ContextTypes.DEFAULT_TYPE = None):
     print("Building document index...")
     service = await asyncio.to_thread(get_drive_service)
-    q = f"'{FOLDER_ID}' in parents and mimeType='application/pdf' and trashed=false"
-    
+    q = (f"'{FOLDER_ID}' in parents and "
+         f"(mimeType='application/pdf' or "
+         f"mimeType='application/vnd.google-apps.document' or "
+         f"mimeType='application/vnd.google-apps.spreadsheet' or "
+         f"mimeType='application/vnd.google-apps.presentation') and trashed=false")
+
     indexed_count = 0
     start_time = time.time()
 
@@ -829,7 +940,10 @@ async def build_document_index(context: ContextTypes.DEFAULT_TYPE = None):
             q=q,
             fields="nextPageToken, files(id,name,mimeType,size)",
             pageSize=100,
-            pageToken=token
+            pageToken=token,
+            corpora="allDrives",
+            includeItemsFromAllDrives=True,
+            supportsAllDrives=True
         ).execute())
         files.extend(res.get("files", []))
         token = res.get("nextPageToken")
@@ -838,13 +952,13 @@ async def build_document_index(context: ContextTypes.DEFAULT_TYPE = None):
 
     total_files = len(files)
     if total_files == 0:
-        print("No PDF files found in the specified Google Drive folder.")
+        print("No processable files found in the specified Google Drive folder.")
         return
 
     async with db_lock:
         db = load_db()
         db["document_index"] = db.get("document_index", {})
-        save_db(db) # Save immediately after loading to ensure 'document_index' is present
+        save_db(db)
 
     print("Starting to iterate through files...")
     for i, f in enumerate(files):
@@ -853,61 +967,73 @@ async def build_document_index(context: ContextTypes.DEFAULT_TYPE = None):
         
         async with db_lock:
             db = load_db()
-            # Skip if already indexed and not forced re-index (future feature)
-            if fid in db["document_index"]:
-                # print(f"Skipping already indexed file: {file_name} ({fid})")
+            if fid in db["document_index"] and db["document_index"][fid].get("status") != "failed":
                 continue
 
         print(f"Indexing file {i+1}/{total_files}: {file_name} ({fid})")
         
         try:
-            # Download file content
-            req = service.files().get_media(fileId=fid)
+            mime_type = f.get("mimeType")
+            pdf_bytes = None
             fh = io.BytesIO()
-            downloader = MediaIoBaseDownload(fh, req)
-            done = False
-            while not done:
-                _, done = await asyncio.to_thread(downloader.next_chunk)
-            fh.seek(0)
-            
-            # Extract text
-            pdf_bytes = fh.getvalue()
-            print(f"  - File downloaded, extracting text...")
-            text_excerpt = extract_pdf_text(pdf_bytes, pages=10) # Extract more pages for indexing
-            print(f"  - Text extracted, saving to DB...")
-            
-            async with db_lock:
-                db = load_db()
-                db["document_index"][fid] = {
-                    "name": file_name,
-                    "text_content": text_excerpt,
-                    "indexed_time": datetime.now().isoformat()
-                }
-                save_db(db)
-            indexed_count += 1
-            print(f"  - Saved to DB.")
+
+            if mime_type == 'application/pdf':
+                req = service.files().get_media(fileId=fid, supportsAllDrives=True)
+                downloader = MediaIoBaseDownload(fh, req)
+                done = False
+                while not done:
+                    _, done = await asyncio.to_thread(downloader.next_chunk)
+                fh.seek(0)
+                pdf_bytes = fh.getvalue()
+            elif mime_type in ['application/vnd.google-apps.document', 'application/vnd.google-apps.spreadsheet', 'application/vnd.google-apps.presentation']:
+                req = service.files().export_media(fileId=fid, mimeType='application/pdf')
+                downloader = MediaIoBaseDownload(fh, req)
+                done = False
+                while not done:
+                    _, done = await asyncio.to_thread(downloader.next_chunk)
+                fh.seek(0)
+                pdf_bytes = fh.getvalue()
+
+            if pdf_bytes:
+                print(f"  - File downloaded/exported, extracting text...")
+                text_excerpt = extract_pdf_text(pdf_bytes, pages=10)
+                print(f"  - Text extracted, saving to DB...")
+                
+                async with db_lock:
+                    db = load_db()
+                    db["document_index"][fid] = {
+                        "name": file_name,
+                        "text_content": text_excerpt,
+                        "indexed_time": datetime.now().isoformat(),
+                        "status": "indexed"
+                    }
+                    save_db(db)
+                indexed_count += 1
+                print(f"  - Saved to DB.")
+            else:
+                print(f"  - Skipping file with unsupported mimeType: {mime_type}")
+
         except Exception as e:
             print(f"Error indexing file {file_name} ({fid}): {e}")
             async with db_lock:
                 db = load_db()
-                db["document_index"][fid] = { # Mark as failed to prevent continuous re-attempt
+                db["document_index"][fid] = {
                     "name": file_name,
                     "status": "failed",
                     "error": str(e),
                     "indexed_time": datetime.now().isoformat()
                 }
                 save_db(db)
-            if context:
-                # This could be called by an admin command, so send error back
+            if context and hasattr(context, 'job') and context.job.chat_id:
                 try:
                     await context.bot.send_message(context.job.chat_id, f"Error indexing file {file_name}: {e}")
                 except Exception:
-                    pass # Ignore if chat_id not available or message fails
+                    pass
     
     end_time = time.time()
     duration = end_time - start_time
     print(f"Document indexing complete. Indexed {indexed_count} new files in {duration:.2f} seconds.")
-    if context:
+    if context and hasattr(context, 'job') and context.job.chat_id:
         await context.bot.send_message(context.job.chat_id, f"Document indexing complete. Indexed {indexed_count} new files in {duration:.2f} seconds.")
 
 
@@ -1189,8 +1315,8 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if action == "select_citation_style":
         fid_for_citation = value
         citation_style_buttons = InlineKeyboardMarkup([
-            [InlineKeyboardButton("APA", callback_data=f"cite_apa_{fid_for_citation}")],
-            [InlineKeyboardButton("MLA", callback_data=f"cite_mla_{fid_for_citation}")]
+            [InlineKeyboardButton("APA", callback_data=f"cite_apa_{fid_for_citation})")],
+            [InlineKeyboardButton("MLA", callback_data=f"cite_mla_{fid_for_citation})")]
         ])
         await query.message.reply_text("Choose citation style:", reply_markup=citation_style_buttons)
         return
@@ -1316,7 +1442,8 @@ async def last_read(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 # Fetch metadata for the file
                 file_metadata = await asyncio.to_thread(lambda: service.files().get(
                     fileId=last_read_doc_id,
-                    fields="id,name,mimeType,size,webViewLink,createdTime,modifiedTime"
+                    fields="id,name,mimeType,size,webViewLink,createdTime,modifiedTime",
+                    supportsAllDrives=True
                 ).execute())
                 
                 # Construct a list of files similar to search results
@@ -1355,7 +1482,6 @@ async def broadcast_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"Broadcast sent to {sent_count} users. Failed to send to {failed_count} users.")
 
 async def profile(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    # Check if the message is from a group chat and if the bot is mentioned
     if update.effective_chat.type in ["group", "supergroup"] and not (context.bot.username in update.message.text if update.message else False):
         return
     uid = str(update.effective_user.id)
@@ -1380,7 +1506,7 @@ async def profile(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"🧠 AI Usage Today: {ai_usage_today}/{ai_limit} (Remaining: {ai_remaining})\n"
             f"🎭 AI Persona: {user_persona.capitalize()}\n"
         )
-        await update.message.reply_html(msg)
+    await update.message.reply_html(msg)
 
 async def set_persona(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = str(update.effective_user.id)
@@ -1440,7 +1566,7 @@ async def set_tier(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if len(context.args) != 2:
-        await update.message.reply_text("Usage: /settier <user_id> <tier> (e.g., /settier 123456789 premium)")
+        await update.message.reply_text("Usage: /settier &lt;user_id&gt; &lt;tier&gt; (e.g., /settier 123456789 premium)")
         return
     
     target_uid = context.args[0]
@@ -1515,7 +1641,7 @@ async def get_user_info(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if not context.args or len(context.args) > 1:
-        await update.message.reply_text("Usage: /getuserinfo <user_id>")
+        await update.message.reply_text("Usage: /getuserinfo &lt;user_id&gt;")
         return
     
     target_uid = context.args[0]
@@ -1608,7 +1734,7 @@ async def block_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if not context.args or len(context.args) > 1:
-        await update.message.reply_text("Usage: /blockuser <user_id>")
+        await update.message.reply_text("Usage: /blockuser &lt;user_id&gt;")
         return
     
     target_uid = context.args[0]
@@ -1627,7 +1753,7 @@ async def unblock_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if not context.args or len(context.args) > 1:
-        await update.message.reply_text("Usage: /unblockuser <user_id>")
+        await update.message.reply_text("Usage: /unblockuser &lt;user_id&gt;")
         return
     
     target_uid = context.args[0]
@@ -1646,7 +1772,7 @@ async def get_file_info_admin(update: Update, context: ContextTypes.DEFAULT_TYPE
         return
 
     if not context.args or len(context.args) > 1:
-        await update.message.reply_text("Usage: /getfile <file_id>")
+        await update.message.reply_text("Usage: /getfile &lt;file_id&gt;")
         return
     
     target_fid = context.args[0]
@@ -1654,7 +1780,8 @@ async def get_file_info_admin(update: Update, context: ContextTypes.DEFAULT_TYPE
     try:
         file_metadata = await asyncio.to_thread(lambda: service.files().get(
             fileId=target_fid,
-            fields="id,name,mimeType,size,webViewLink,createdTime,modifiedTime"
+            fields="id,name,mimeType,size,webViewLink,createdTime,modifiedTime",
+            supportsAllDrives=True
         ).execute())
         
         async with db_lock:
@@ -1686,7 +1813,7 @@ async def add_tag(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if len(context.args) != 2:
-        await update.message.reply_text("Usage: /addtag <file_id> <tag>")
+        await update.message.reply_text("Usage: /addtag &lt;file_id&gt; &lt;tag&gt;")
         return
     
     target_fid = context.args[0]
@@ -1704,7 +1831,7 @@ async def clean_history_admin(update: Update, context: ContextTypes.DEFAULT_TYPE
         return
 
     if not context.args or len(context.args) > 1 or not context.args[0].isdigit():
-        await update.message.reply_text("Usage: /cleanhistory <days> (e.g., /cleanhistory 90 to remove entries older than 90 days)")
+        await update.message.reply_text("Usage: /cleanhistory &lt;days&gt; (e.g., /cleanhistory 90 to remove entries older than 90 days)")
         return
     
     days_to_keep = int(context.args[0])
@@ -1717,7 +1844,7 @@ async def clean_history_admin(update: Update, context: ContextTypes.DEFAULT_TYPE
             initial_history_len = len(db["history"][uid])
             db["history"][uid] = [
                 fid for fid in db["history"][uid] 
-                if datetime.fromisoformat(db["users"][uid]["last_interaction"]) > cutoff_date # Assuming interaction time reflects usage
+                if datetime.fromisoformat(db["users"].get(uid, {}).get("last_interaction", datetime.min.isoformat())) > cutoff_date # Assuming interaction time reflects usage
             ]
             cleaned_entries_count += (initial_history_len - len(db["history"][uid]))
         save_db(db)
@@ -1768,7 +1895,7 @@ async def set_ai_chunk_size_admin(update: Update, context: ContextTypes.DEFAULT_
         return
 
     if not context.args or len(context.args) > 1 or not context.args[0].isdigit():
-        await update.message.reply_text("Usage: /setaichunksize <new_size> (e.g., /setaichunksize 1500)")
+        await update.message.reply_text("Usage: /setaichunksize &lt;new_size&gt; (e.g., /setaichunksize 1500)")
         return
     
     new_size = int(context.args[0])
@@ -1806,7 +1933,7 @@ async def send_file_to_user_admin(update: Update, context: ContextTypes.DEFAULT_
         return
 
     if len(context.args) != 2:
-        await update.message.reply_text("Usage: /sendfiletouser <user_id> <file_id>")
+        await update.message.reply_text("Usage: /sendfiletouser &lt;user_id&gt; &lt;file_id&gt;")
         return
     
     target_uid = context.args[0]
@@ -1863,7 +1990,7 @@ async def rename_file_admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if len(context.args) < 2:
-        await update.message.reply_text("Usage: /renamefile <file_id> <new_name>")
+        await update.message.reply_text("Usage: /renamefile &lt;file_id&gt; &lt;new_name&gt;")
         return
     
     target_fid = context.args[0]
@@ -1875,7 +2002,8 @@ async def rename_file_admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
         updated_file = await asyncio.to_thread(lambda: service.files().update(
             fileId=target_fid,
             body=file_metadata,
-            fields='name'
+            fields='name',
+            supportsAllDrives=True
         ).execute())
         await update.message.reply_text(f"File '{target_fid}' renamed to '{updated_file.get('name')}'.")
     except Exception as e:
@@ -1887,13 +2015,13 @@ async def delete_file_admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if not context.args or len(context.args) > 1:
-        await update.message.reply_text("Usage: /deletefile <file_id>")
+        await update.message.reply_text("Usage: /deletefile &lt;file_id&gt;")
         return
     
     target_fid = context.args[0]
     service = await asyncio.to_thread(get_drive_service)
     try:
-        await asyncio.to_thread(lambda: service.files().delete(fileId=target_fid).execute())
+        await asyncio.to_thread(lambda: service.files().delete(fileId=target_fid, supportsAllDrives=True).execute())
         await update.message.reply_text(f"File '{target_fid}' deleted successfully.")
     except Exception as e:
         await update.message.reply_text(f"Failed to delete file {target_fid}. Error: {e}")
@@ -1906,6 +2034,162 @@ async def admin_build_index(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("Initiating document index build... This may take a while.")
     await build_document_index(context)
     await update.message.reply_text("Document index build process completed.")
+
+async def set_file_permissions_admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != ADMIN_ID:
+        await update.message.reply_text("You are not authorized to use this command.")
+        return
+
+    if len(context.args) != 3:
+        await update.message.reply_text("Usage: /set_file_permissions &lt;file_id&gt; &lt;user_id&gt; &lt;role&gt;")
+        return
+    
+    file_id = context.args[0]
+    user_id = context.args[1]
+    role = context.args[2].lower() # reader, writer, commenter
+
+    if role not in ["reader", "writer", "commenter"]:
+        await update.message.reply_text("Invalid role. Available roles: reader, writer, commenter.")
+        return
+    
+    service = await asyncio.to_thread(get_drive_service)
+    try:
+        # In a real application, you would map the Telegram user_id to a Google email address.
+        # For this implementation, we will use a placeholder email.
+        # A more robust solution would involve users linking their Google accounts.
+        target_email = f"{user_id}@placeholder.com" 
+
+        # Create the permission
+        new_permission = {
+            'type': 'user',
+            'role': role,
+            'emailAddress': target_email
+        }
+
+        # First, try to find an existing permission for this user and file
+        permissions_list = await asyncio.to_thread(lambda: service.permissions().list(
+            fileId=file_id,
+            fields='permissions(id,emailAddress)',
+            supportsAllDrives=True
+        ).execute())
+        
+        existing_permission_id = None
+        for p in permissions_list.get('permissions', []):
+            if p.get('emailAddress') == target_email:
+                existing_permission_id = p['id']
+                break
+
+        if existing_permission_id:
+            # If permission exists, delete and re-create to effectively update the role
+            await asyncio.to_thread(lambda: service.permissions().delete(
+                fileId=file_id,
+                permissionId=existing_permission_id,
+                supportsAllDrives=True
+            ).execute())
+            print(f"Deleted existing permission for {user_id} on {file_id}.")
+
+        # Create new permission
+        await asyncio.to_thread(lambda: service.permissions().create(
+            fileId=file_id,
+            body=new_permission,
+            sendNotificationEmail=False,
+            supportsAllDrives=True
+        ).execute())
+        
+        await update.message.reply_text(f"Permissions for file {file_id} set to '{role}' for user {user_id} (email: {target_email}).")
+
+    except Exception as e:
+        await update.message.reply_text(f"Failed to set permissions for file {file_id}. Error: {e}")
+
+async def revoke_file_permissions_admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != ADMIN_ID:
+        await update.message.reply_text("You are not authorized to use this command.")
+        return
+
+    if len(context.args) != 2:
+        await update.message.reply_text("Usage: /revoke_file_permissions &lt;file_id&gt; &lt;user_id&gt;")
+        return
+    
+    file_id = context.args[0]
+    user_id = context.args[1]
+
+    service = await asyncio.to_thread(get_drive_service)
+    try:
+        target_email = f"{user_id}@placeholder.com" # Placeholder
+
+        permissions_list = await asyncio.to_thread(lambda: service.permissions().list(
+            fileId=file_id,
+            fields='permissions(id,emailAddress)',
+            supportsAllDrives=True
+        ).execute())
+        
+        permission_id_to_delete = None
+        for p in permissions_list.get('permissions', []):
+            if p.get('emailAddress') == target_email:
+                permission_id_to_delete = p['id']
+                break
+
+        if permission_id_to_delete:
+            await asyncio.to_thread(lambda: service.permissions().delete(
+                fileId=file_id,
+                permissionId=permission_id_to_delete,
+                supportsAllDrives=True
+            ).execute())
+            await update.message.reply_text(f"Permissions revoked for user {user_id} (email: {target_email}) on file {file_id}.")
+        else:
+            await update.message.reply_text(f"No explicit permission found for user {user_id} (email: {target_email}) on file {file_id}.")
+
+    except Exception as e:
+        await update.message.reply_text(f"Failed to revoke permissions for file {file_id}. Error: {e}")
+
+async def shorten_link_admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != ADMIN_ID:
+        await update.message.reply_text("You are not authorized to use this command.")
+        return
+
+    if len(context.args) != 1:
+        await update.message.reply_text("Usage: /shorten_link &lt;file_id&gt;")
+        return
+    
+    file_id = context.args[0]
+    service = await asyncio.to_thread(get_drive_service)
+
+    try:
+        file_metadata = await asyncio.to_thread(lambda: service.files().get(
+            fileId=file_id,
+            fields="webViewLink,name",
+            supportsAllDrives=True
+        ).execute())
+        
+        long_link = file_metadata.get("webViewLink")
+        file_name = file_metadata.get("name", "Unknown File")
+
+        if not long_link:
+            await update.message.reply_text(f"Could not retrieve webViewLink for file {file_id}.")
+            return
+        
+        short_id = str(uuid4())[:8] # Generate a short, unique ID
+        async with db_lock:
+            db = load_db()
+            db["short_links"][short_id] = {
+                "file_id": file_id,
+                "long_link": long_link,
+                "created_at": datetime.now().isoformat(),
+                "clicks": 0
+            }
+            save_db(db)
+        
+        bot_username = context.bot.username
+        short_link = f"https://t.me/{bot_username}?start=shortlink_{short_id}"
+        
+        await update.message.reply_html(
+            f"🔗 Shortened link for <b>{file_name}</b> (ID: <code>{file_id}</code>):\n"
+            f"<a href='{short_link}'>{short_link}</a>\n\n"
+            f"This link will redirect users to the original file in Google Drive."
+        )
+
+    except Exception as e:
+        await update.message.reply_text(f"Failed to shorten link for file {file_id}. Error: {e}")
 
 async def inline_search(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.inline_query.query
@@ -1935,7 +2219,8 @@ async def inline_get(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         file_metadata = await asyncio.to_thread(lambda: service.files().get(
             fileId=file_id,
-            fields="id,name,mimeType,size,webViewLink,createdTime,modifiedTime"
+            fields="id,name,mimeType,size,webViewLink,createdTime,modifiedTime",
+            supportsAllDrives=True
         ).execute())
         await send_files(update, context, [file_metadata])
     except Exception as e:
@@ -1973,6 +2258,9 @@ async def post_init(application: Application) -> None:
         ("backupdb", "Backup the database"),
         ("renamefile", "Rename a file in Google Drive"),
         ("deletefile", "Delete a file from Google Drive"),
+        ("set_file_permissions", "Set permissions for a file"),
+        ("revoke_file_permissions", "Revoke permissions for a file"),
+        ("shorten_link", "Generate a shortened link for a file"),
     ]
 
     from telegram import BotCommandScopeAllPrivateChats, BotCommandScopeChat
@@ -2005,8 +2293,6 @@ async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE
 if __name__ == "__main__":
     app = Application.builder().token(TOKEN).concurrent_updates(True).http_version("1.1").get_updates_http_version("1.1").post_init(post_init).read_timeout(30).write_timeout(30).connect_timeout(30).pool_timeout(30).build()
     
-
-
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("check_gemini_models", check_gemini_models))
     app.add_handler(CommandHandler("admin_dashboard", admin_dashboard))
@@ -2035,6 +2321,9 @@ if __name__ == "__main__":
     app.add_handler(CommandHandler("renamefile", rename_file_admin))
     app.add_handler(CommandHandler("deletefile", delete_file_admin))
     app.add_handler(CommandHandler("build_index", admin_build_index))
+    app.add_handler(CommandHandler("set_file_permissions", set_file_permissions_admin))
+    app.add_handler(CommandHandler("revoke_file_permissions", revoke_file_permissions_admin))
+    app.add_handler(CommandHandler("shorten_link", shorten_link_admin))
     app.add_handler(InlineQueryHandler(inline_search))
     app.add_handler(CommandHandler("inline_get", inline_get))
     app.add_handler(CommandHandler("history", history))

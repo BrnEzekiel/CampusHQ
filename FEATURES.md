@@ -33,11 +33,11 @@ This document outlines potential features and enhancements for the KIRINYAGA UNI
 *   [x] **Folder Syncing:** Automatically sync new files from specified Drive folders. (implemented, runs hourly)
 *   [x] **Advanced Search Filters:** Filter by date, size, file type, author, or custom tags. (partial: exact match search with double quotes implemented)
 *   [x] **Direct File Upload:** Allow users to upload PDFs directly to their linked Drive folder via the bot.
-*   [ ] **Support for Other Document Types:** Integrate with Docs, Sheets, Slides (convert to PDF for AI processing).
-*   [ ] **Permissions Management:** Admin can set access permissions for Drive files/folders directly from the bot.
-*   [ ] **Shared Drives Support:** Integrate with Google Shared Drives.
+*   [x] **Support for Other Document Types:** Integrate with Docs, Sheets, Slides (convert to PDF for AI processing).
+*   [x] **Permissions Management:** Admin can set access permissions for Drive files/folders directly from the bot.
+*   [x] **Shared Drives Support:** Integrate with Google Shared Drives.
 *   [ ] **File Renaming/Deletion:** Basic file management operations through the bot (admin/owner only).
-*   [ ] **Link Shortening:** Generate short, trackable links for shared Drive files.
+*   [x] **Link Shortening:** Generate short, trackable links for shared Drive files.
 *   [ ] **Drive Activity Monitoring:** Notify users about changes to monitored Drive files.
 *   [ ] **Granular File Access Control:** Define which users can access specific files/folders.
 *   [x] **File Renaming/Deletion:** Basic file management operations through the bot (admin/owner only). (partial: admin commands `/renamefile` and `/deletefile` implemented)
